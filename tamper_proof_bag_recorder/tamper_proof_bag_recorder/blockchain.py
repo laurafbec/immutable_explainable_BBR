@@ -45,6 +45,18 @@ class Blockchain:
         return chained_hash
         #return hash_value
 
+    # CAMBIO: eslabon de la cadena calculado sobre los bytes serializados del
+    # mensaje, tal y como se guardan en el bag. Incluye topic y timestamp, de
+    # modo que mover un mensaje de topic o cambiarle el instante tambien rompe
+    # la cadena. El grabador y el verificador DEBEN usar esta misma funcion.
+    def chain_hash(self, previous_hash, topic, t, data):
+        m = hashlib.sha256()
+        m.update(bytes.fromhex(previous_hash))
+        m.update(topic.encode('utf-8'))
+        m.update(int(t).to_bytes(8, 'little', signed=False))
+        m.update(bytes(data))
+        return m.hexdigest()
+
     
     def build_and_send_transaction(self, contract, function_name, *args):
         # Get the nonce of the account

@@ -30,6 +30,8 @@ import yaml
 
 import secrets
 import hashlib
+import queue
+import threading
 
 
 
@@ -199,9 +201,33 @@ class TamperProofBagRecorder(Node):
         self.topic_messages_counters = {}
         self.building_block = False
 
+        # CAMBIO: lista de suscripciones (antes solo se guardaba la ultima y
+        # al parar solo se destruia esa)
+        self.subscriptions_list = []
+
+        # CAMBIO: ultimo timestamp escrito, para garantizar timestamps
+        # estrictamente crecientes (el orden de lectura del bag = orden de la cadena)
+        self.last_t = 0
+
+        # CAMBIO: checkpoints anclados en esta grabacion (se guardan en un
+        # fichero junto al bag para que el verificador pueda compararlos)
+        self.anchored_checkpoints = []
+
+        # CAMBIO: traza opcional (topic, t, sha256 de los bytes) para depurar
+        # la verificacion. Parametro 'trace_csv': '' = desactivada
+        self.declare_parameter('trace_csv', '')
+        self.trace_csv_path = self.get_parameter('trace_csv').get_parameter_value().string_value
+        self.trace_file = None
+
+        # CAMBIO: las transacciones se envian desde un hilo aparte, para que
+        # el callback nunca espere a la blockchain (wait_for_transaction_receipt)
+        self.anchor_queue = queue.Queue()
+        self.anchor_thread = threading.Thread(target=self.anchor_worker, daemon=True)
+        self.anchor_thread.start()
+
         # Transaction block gas estimation
         #self.block_gas_limit = self.blockchain.get_block_gas_limit()
-        
+
 
 
     def BagRecorder_callback(self, request, response):
@@ -220,12 +246,27 @@ class TamperProofBagRecorder(Node):
         default_qos = 10
         
         if request.data == True:
+            # CAMBIO: nonce nuevo en cada grabacion y contadores a cero, para
+            # que cada bag tenga su propia cadena verificable desde su nonce
+            self.previous_hash = self.generate_random_hash()
+            self.topic_messages_counters = {}
+            self.hash_value_list = []
+            self.anchored_checkpoints = []
+            self.last_t = 0
+            self.uri = uri
+            self.initial_nonce = self.previous_hash
+            self.get_logger().info("Bag: %s" % (uri))
+            self.get_logger().info("Initial nonce %s" % (self.previous_hash))
+            if self.trace_csv_path:
+                self.trace_file = open(self.trace_csv_path, 'w')
+                self.trace_file.write("topic,t,sha256_bytes\n")
+
             self.record = True
             try:
                 self.writer.open(storage_options, converter_options)
             except RuntimeError:
                 self.get_logger().error('Failed to create database directory {}'.format(uri))
-          
+
             # Topics' specification and writer's registering process
             for topic, (msg_type, type_string, qos_profile, bc_rate) in self.topics_qos_profiles.items():
                 if qos_profile:
@@ -240,16 +281,21 @@ class TamperProofBagRecorder(Node):
                 if qos_profile is None:
                     qos_profile = default_qos
                 topic_name = topic
-                self.subscription = self.create_subscription(msg_type, topic, lambda msg, topic_name=topic, bc_rate=bc_rate: self.topic_callback(msg, topic_name, bc_rate), qos_profile)
-        
-            
+                # CAMBIO: raw=True -> el callback recibe los bytes CDR tal cual,
+                # sin deserializar; son exactamente los bytes que se escriben en el bag
+                subscription = self.create_subscription(msg_type, topic, lambda data, topic_name=topic, bc_rate=bc_rate: self.topic_callback(data, topic_name, bc_rate), qos_profile, raw=True)
+                self.subscriptions_list.append(subscription)
+
+
             response.success = True
             response.message = 'Recording...'
 
         if request.data == False:
-            self.record = False            
-            if hasattr(self, 'subscription'):
-               self.destroy_subscription(self.subscription)
+            self.record = False
+            # CAMBIO: se destruyen todas las suscripciones, no solo la ultima
+            for subscription in self.subscriptions_list:
+                self.destroy_subscription(subscription)
+            self.subscriptions_list = []
 
             self.writer = None
             try:
@@ -261,27 +307,58 @@ class TamperProofBagRecorder(Node):
             response.success = False
             response.message = 'Not recording...'
 
-            # Send last messages to the Blockchain
-            self.message_counter = 0
+            # CAMBIO: ya no se vuelve a hashear el ultimo mensaje (antes se
+            # hasheaba dos veces y el verificador no lo replicaba). Se ancla la
+            # cabeza final de la cadena, que resume todos los mensajes grabados.
+            if not self.hash_value_list or self.hash_value_list[-1] != self.previous_hash:
+                self.hash_value_list.append(self.previous_hash)
+            self.queue_anchor()
 
-            # Get last message value
-            message_str = str(self.last_msg)
-            hash_value = self.blockchain.get_hash_value(message_str, self.previous_hash)
-            self.previous_hash = hash_value
+            # Esperar a que el hilo haya enviado todas las transacciones pendientes
+            self.anchor_queue.join()
+            self.get_logger().info("Final chain head: %s" % (self.previous_hash))
 
-            # Store hash in the Blockchain network
-            if len(self.hash_value_list) < TamperProofBagRecorder.N_HASHES_BLOCK:
-                self.hash_value_list.append(hash_value)
-                self.blockchain.store_hash_in_blockchain(self.hash_value_list)
-                self.hash_value_list.clear()
-            else:
-                self.blockchain.store_hash_in_blockchain(self.hash_value_list)
-                self.hash_value_list.clear()
-                # Sending the last messages hash if the list's size exceeds gas limit per block
-                self.hash_value_list.append(hash_value)
-                self.blockchain.store_hash_in_blockchain(self.hash_value_list)
-        
+            if self.trace_file:
+                self.trace_file.close()
+                self.trace_file = None
+
+            # CAMBIO: guardar nonce y checkpoints anclados junto al bag
+            self.save_integrity_file()
+
         return response
+
+    # CAMBIO: envia la lista pendiente de checkpoints al hilo de anclaje
+    def queue_anchor(self):
+        if self.hash_value_list:
+            batch = list(self.hash_value_list)
+            self.anchored_checkpoints.extend(batch)
+            self.anchor_queue.put(batch)
+            self.hash_value_list.clear()
+
+    # CAMBIO: hilo que envia las transacciones a la blockchain
+    def anchor_worker(self):
+        while True:
+            batch = self.anchor_queue.get()
+            try:
+                self.get_logger().info("Sending transaction with %d checkpoints..." % len(batch))
+                self.blockchain.store_hash_in_blockchain(batch)
+            except Exception as e:
+                self.get_logger().error("Anchoring failed: %s" % e)
+            finally:
+                self.anchor_queue.task_done()
+
+    # CAMBIO: fichero con lo necesario para verificar el bag
+    def save_integrity_file(self):
+        info = {
+            'rosbag_uri': self.uri,
+            'initial_nonce': self.initial_nonce,
+            'final_head': self.previous_hash,
+            'messages_per_topic': dict(self.topic_messages_counters),
+            'anchored_checkpoints': list(self.anchored_checkpoints),
+        }
+        with open(self.uri + '_integrity.yaml', 'w') as f:
+            yaml.safe_dump(info, f, sort_keys=False)
+        self.get_logger().info("Integrity file: %s_integrity.yaml" % self.uri)
 
     # Create QoS object from dictionary
     def create_qos_profile(properties):
@@ -291,34 +368,40 @@ class TamperProofBagRecorder(Node):
         return qos
   
     # Callbacks functions to pass the serialized message to the writer
-    def topic_callback(self, msg, topic_name, bc_rate):
+    # CAMBIO: 'data' son los bytes serializados (raw=True), no el mensaje
+    def topic_callback(self, data, topic_name, bc_rate):
         if self.record:
             try:
                 if topic_name not in self.topic_messages_counters:
-                  self.topic_messages_counters[topic_name] = 0    
+                  self.topic_messages_counters[topic_name] = 0
 
-                self.writer.write(topic_name, serialize_message(msg), self.get_clock().now().nanoseconds)
+                # CAMBIO: timestamp estrictamente creciente. Con tiempo simulado
+                # varios mensajes pueden tener el mismo instante; asi el orden
+                # de lectura del bag coincide siempre con el orden de la cadena.
+                t = max(self.get_clock().now().nanoseconds, self.last_t + 1)
+                self.last_t = t
+
+                # Los mismos bytes van al bag y a la cadena
+                self.writer.write(topic_name, data, t)
 
                 self.topic_messages_counters[topic_name] += 1
-                self.last_msg = msg
 
+                # CAMBIO: TODOS los mensajes entran en la cadena (antes solo
+                # 1 de cada bc_rate). Se hashean los bytes, sin str() ni base64.
+                self.previous_hash = self.blockchain.chain_hash(self.previous_hash, topic_name, t, data)
+
+                if self.trace_file:
+                    self.trace_file.write("%s,%d,%s\n" % (topic_name, t, hashlib.sha256(data).hexdigest()))
+
+                # CAMBIO: bc_rate ya no decide que se hashea, sino cada cuantos
+                # mensajes del topic se toma la cabeza de la cadena como
+                # checkpoint para anclarla en la blockchain.
                 if self.topic_messages_counters[topic_name] % bc_rate == 0:
-                  message_str = str(msg)
-                  hash_value = self.blockchain.get_hash_value(message_str, self.previous_hash)
-                  self.get_logger().info("Hash value: %s" % (hash_value))
+                  self.hash_value_list.append(self.previous_hash)
 
-                  # Hashes' list gas estimation
-                  #hash_estimated_gas = self.blockchain.get_hashes_list_gas_price(self.hash_value_list)
-                  #self.get_logger().info("Estimated hash list gas: %s" % (hash_estimated_gas))
-                
-                  self.previous_hash = hash_value
-                  self.hash_value_list.append(hash_value)
-
-                  # Store hash in the Blockchain network
+                # Store hash in the Blockchain network (en el hilo de anclaje)
                 if len(self.hash_value_list) >= TamperProofBagRecorder.N_HASHES_BLOCK:
-                    self.get_logger().info("Sending transaction...")
-                    self.blockchain.store_hash_in_blockchain(self.hash_value_list)
-                    self.hash_value_list.clear()
+                    self.queue_anchor()
 
             except RuntimeError:
                 self.get_logger().error('{} topic has not been created yet! Call create_topic first.'.format(topic_name))

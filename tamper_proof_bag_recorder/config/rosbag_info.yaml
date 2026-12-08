@@ -1,5 +1,14 @@
 bag_reader_chained_proofs:
   ros__parameters:
-    rosbag_uri: "/home/laura/ros2_ws/rosbag_output/bag_20240110-1354811973/bag_20240110-1354811973_0.mcap"
-    initial_nonce: "792e49d628710dfc007d8111ab7be7682d593fbe9fa69bbbcd66ed671c43dd95"
+    # Fichero que genera el grabador al parar (<bag>_integrity.yaml).
+    # Si se indica, de el se toman el bag, el nonce y los checkpoints
+    # (manda sobre rosbag_uri e initial_nonce).
+    integrity_file: ""
+    # Solo se usan si integrity_file esta vacio
+    rosbag_uri: ""
+    initial_nonce: ""
+    # 'none' | 'last' (solo la cabeza final) | 'all' (todos los checkpoints)
+    check_on_chain: "last"
+    # Traza opcional para depurar: ruta de un CSV, o "" para desactivarla
+    trace_csv: ""
     initialpose: 1
